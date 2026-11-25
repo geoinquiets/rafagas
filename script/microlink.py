@@ -3,6 +3,7 @@
 # dependencies = [
 #     "requests",
 #     "python-frontmatter",
+#     "pyyaml",
 # ]
 # ///
 
@@ -12,6 +13,7 @@ import logging
 from pathlib import Path
 import frontmatter
 import time
+import yaml
 
 _MAPBOX_TOKEN_RE = re.compile(r'[?&]access_token=pk\.eyJ[A-Za-z0-9_.=\-]+')
 
@@ -65,7 +67,44 @@ class Microlink(object):
             logging.error(e)
 
 
-def process(post):
+def _unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
+        value = value[1:-1]
+    return value
+
+
+def insert_microlink(lines, link, data):
+    """Insert a `microlink:` block after the rafaga item that owns `link`.
+
+    Edits the raw lines only, so the rest of the file stays byte-identical
+    (no key reordering, no rewrapping). Returns True when inserted.
+    """
+    link_re = re.compile(r'^(\s*(?:-\s+)?)link:\s*(.+?)\s*$')
+    for i, line in enumerate(lines):
+        m = link_re.match(line)
+        if not m or _unquote(m.group(2)) != link:
+            continue
+        key_indent = len(m.group(1))
+        end = i
+        for j in range(i + 1, len(lines)):
+            nxt = lines[j]
+            if not nxt.strip():
+                continue
+            if len(nxt) - len(nxt.lstrip()) < key_indent:
+                break
+            end = j
+        block = yaml.safe_dump({'microlink': data}, default_flow_style=False,
+                               allow_unicode=True, sort_keys=True, width=10000)
+        pad = ' ' * key_indent
+        lines[end + 1:end + 1] = [pad + b for b in block.splitlines()]
+        return True
+    return False
+
+
+def process(post, lines):
+    """Fetch missing microlink data. Returns True if `lines` were changed."""
+    changed = False
     for rafaga in post['rafagas']:
         if 'link' not in rafaga:
             rid = post['rid']
@@ -78,9 +117,11 @@ def process(post):
                 time.sleep(2)
                 microlink_data = Microlink.microlink(rafaga['link'])
                 if microlink_data is not None:
-                    rafaga['microlink'] = microlink_data
-
-    return post
+                    if insert_microlink(lines, rafaga['link'], microlink_data):
+                        changed = True
+                    else:
+                        logging.warning('Could not place microlink for {}'.format(rafaga['link']))
+    return changed
 
 
 if __name__ == "__main__":
@@ -90,20 +131,18 @@ if __name__ == "__main__":
         datefmt='%I:%M:%S %p')
 
     p = Path('_posts/')
-    for md in sorted(p.glob('**/*.md'), reverse=True)[:50]:
-            
+    for md in sorted(p.glob('**/*.md'), reverse=True)[:5]:
         if Microlink.HAS_REACHED_LIMIT:
             logging.warning('At Microlink limit, aborting')
             break
-        if str(md).find('template') == -1 :
-            with md.open() as md_reader:
-                post = frontmatter.load(md_reader)
-                if ('rid' in post and not 'invalid' in post):
-                    rid = post['rid']
-                    logging.info('Processing rafaga {}...'.format(rid))
-                    post_processed = process(post)
-                    if post_processed is not None:
-                        with md.open(mode='w') as md_writer:
-                            md_writer.write(frontmatter.dumps(post_processed))
+        if 'template' in str(md):
+            continue
+        text = md.read_text(encoding='utf-8')
+        post = frontmatter.loads(text)
+        if 'rid' in post and 'invalid' not in post:
+            logging.info('Processing rafaga {}...'.format(post['rid']))
+            lines = text.split('\n')
+            if process(post, lines):
+                md.write_text('\n'.join(lines), encoding='utf-8')
 
     logging.info('Made {} requests to microlink'.format(Microlink.microlink_counter))

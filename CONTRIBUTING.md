@@ -82,7 +82,7 @@ Additionally, the following properties can be also added to any link:
 
 > NOTE: This step is optional. The website does not use the new information yet, so you can skip it.
 
-The script `./script/microlink.py` sends each non-enriched link from the last 5 posts to the <https://microlink.io> API. The API returns a few details about each link. The script saves these details in a `microlink` property. The script then rewrites the frontmatter, so your content can look a bit different.
+The script `./script/microlink.py` sends each non-enriched link from the last 5 posts to the <https://microlink.io> API. The API returns a few details about each link. The script saves these details in a `microlink` property. The script only inserts the new `microlink` block under each link. It does not change the rest of the file, and it skips files without new data. Run `git pull --rebase` first, so the script reads the latest links.
 
 Run the script with `make microlink`. No local Python installation is needed because it runs inside Docker. It takes a few seconds to gather all the metadata. If you want to check that the website stays the same, keep the Jekyll server running.
 
