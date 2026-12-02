@@ -489,6 +489,16 @@ def validate_post(path: str, text: str, index: Index, today: dt.date) -> tuple[l
     return findings, meta
 
 
+RELINK_INHERIT_CODES = {"link-lang", "link-keyw"}
+
+
+def _without_link(eid: str) -> str:
+    """Entry id with the `link` URL dropped."""
+    content = json.loads(eid)
+    content.pop("link", None)
+    return json.dumps(content, sort_keys=True, default=str, ensure_ascii=False)
+
+
 def downgrade_inherited(findings: list[Finding], meta: dict | None, old_text: str | None) -> None:
     """Turn errors that were already in the base version of the post into warnings."""
     if old_text is None or meta is None:
@@ -499,11 +509,15 @@ def downgrade_inherited(findings: list[Finding], meta: dict | None, old_text: st
         return
     old_entries = old.get("rafagas")
     old_ids = {entry_id(e) for e in old_entries if isinstance(e, dict)} if isinstance(old_entries, list) else set()
+    old_relinked = {_without_link(i) for i in old_ids}
     for f in findings:
         if f.level != "error":
             continue
         if f.entry is not None:
-            inherited = f.entry in old_ids
+            inherited = f.entry in old_ids or (
+                # link URL fixed in place (e.g. by update_rafaga.py): style errors on other fields stay inherited
+                f.code in RELINK_INHERIT_CODES and _without_link(f.entry) in old_relinked
+            )
         elif f.field is not None:
             inherited = f.field == "path" or old.metadata.get(f.field) == meta.get(f.field)
         else:
