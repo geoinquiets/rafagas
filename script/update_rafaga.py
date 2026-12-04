@@ -25,6 +25,7 @@ All options can be set via CLI flags or environment variables:
 import argparse
 import logging
 import os
+import re
 from datetime import date, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -75,6 +76,23 @@ def _normalize_url(url: str) -> str:
         return urlunparse((scheme, netloc, path, p.params, query, ""))
     except Exception:
         return url.lower().rstrip("/")
+
+
+def _entry_urls(entry: object) -> set[str]:
+    """Normalized URLs that identify a post/pending entry.
+
+    ``src`` is the URL exactly as it appeared in the toot. It is the stable
+    identity: ``link`` may later be edited (redirects resolved, parameters
+    removed, link-checker fixes). Entries without ``src`` (older posts) are
+    matched by ``link`` only.
+    """
+    if not isinstance(entry, dict):
+        return set()
+    return {
+        _normalize_url(entry[k])
+        for k in ("src", "link")
+        if isinstance(entry.get(k), str) and entry[k]
+    }
 
 
 def _is_fuzzy_duplicate(url: str, candidates: set[str]) -> str | None:
@@ -155,8 +173,7 @@ def gather_existing_data():
 
         if isinstance(rafagas, list):
             for r in rafagas:
-                if isinstance(r, dict) and "link" in r:
-                    published_links.add(_normalize_url(r["link"]))
+                published_links |= _entry_urls(r)
 
     return published_links, max_rid, empty_post_dates
 
@@ -298,7 +315,7 @@ def _load_pending_entries() -> list[dict]:
 def _load_pending_links() -> set[str]:
     """Return normalized URLs already present in the pending translations file."""
     entries = _load_pending_entries()
-    return {_normalize_url(r["link"]) for r in entries if "link" in r}
+    return set().union(*map(_entry_urls, entries))
 
 
 def filter_published(
@@ -430,8 +447,8 @@ def create_post_scaffold(
         "---\n"
         f"date: {today.isoformat()}\n"
         "layout: rafaga\n"
-        "rafagas: []\n"
         f"rid: {next_rid}\n"
+        "rafagas: []\n"
         "---\n"
     )
     filepath.write_text(content)
@@ -488,6 +505,7 @@ def write_pending_file(entries: list[dict]) -> None:
             "desc": entry.get("desc_en", ""),
             "keyw": "",
             "link": entry["link"],
+            "src": entry["link"],
         }
         if "lang" in entry:
             r["lang"] = entry["lang"]
@@ -510,6 +528,107 @@ def write_pending_file(entries: list[dict]) -> None:
         PENDING_FILE,
         len(existing),
     )
+
+
+# ---------------------------------------------------------------------------
+# Step 6b – Attach entries straight to the post (used by the "new post" PR flow)
+# ---------------------------------------------------------------------------
+
+
+def find_post(post_date: date) -> Path | None:
+    """Return the latest rafaga post file dated *post_date* (empty or not)."""
+    found: list[Path] = []
+    for md in sorted((POSTS_DIR / str(post_date.year)).glob(f"{post_date.isoformat()}-*.md")):
+        try:
+            post = frontmatter.load(md.open())
+        except Exception as exc:
+            logging.warning("Could not parse %s: %s", md, exc)
+            continue
+        if post.get("layout") == "rafaga":
+            found.append(md)
+    return found[-1] if found else None
+
+
+def post_links(post_path: Path) -> set[str]:
+    """Normalized links already present in *post_path*."""
+    rafagas = frontmatter.load(post_path.open()).get("rafagas")
+    if not isinstance(rafagas, list):
+        return set()
+    return set().union(*map(_entry_urls, rafagas))
+
+
+_EMPTY_LIST_RE = re.compile(r"^rafagas:[ \t]*\[\][ \t]*$", re.M)
+_ITEM_RE = re.compile(r"^([ \t]*)- desc:", re.M)
+_FM_END_RE = re.compile(r"^---[ \t]*$", re.M)
+
+
+def _insert_after_list(front: str, block: str) -> str:
+    """Insert *block* right after the last item of the ``rafagas:`` list."""
+    lines = front.split("\n")
+    start = next((i for i, l in enumerate(lines) if re.match(r"rafagas:", l)), None)
+    if start is None:
+        raise SystemExit("error: post has no `rafagas:` key")
+    last = start
+    for i in range(start + 1, len(lines)):
+        l = lines[i]
+        if l.strip() == "":
+            continue
+        if l[0] in " \t-#":
+            last = i
+        else:
+            break
+    lines[last + 1 : last + 1] = ["", *block.split("\n")]
+    out = "\n".join(lines)
+    return out if out.endswith("\n") else out + "\n"
+
+
+def write_entries_to_post(post_path: Path, entries: list[dict]) -> None:
+    """Append translated entries to the ``rafagas`` list of *post_path*.
+
+    Existing entries and the rest of the file are left byte-for-byte intact, so
+    the function is safe to run again on a post that was already completed or
+    edited by hand. Entries are written oldest-first (the feed delivers
+    newest-first); ``keyw`` is left empty for the reviewer.
+    """
+    items = []
+    for entry in entries[::-1]:
+        r: dict = {
+            "desc": entry.get("desc_en", ""),
+            "keyw": "",
+            "link": entry["link"],
+            "src": entry["link"],
+        }
+        if "lang" in entry:
+            r["lang"] = entry["lang"]
+        items.append(r)
+    if not items:
+        return
+
+    text = post_path.read_text()
+    ends = list(_FM_END_RE.finditer(text))
+    if len(ends) < 2 or ends[0].start() != 0:
+        raise SystemExit(f"error: {post_path} has no frontmatter block")
+    fm_end = ends[1].start()
+    front = text[:fm_end]
+
+    first_item = _ITEM_RE.search(front)
+    indent = first_item.group(1) if first_item else ""
+    dumped = yaml.dump(
+        items,
+        default_flow_style=False,
+        allow_unicode=True,
+        sort_keys=False,
+        width=120,
+    )
+    block = "\n".join((indent + l) if l else l for l in dumped.rstrip("\n").split("\n"))
+    block = block.replace("\n" + indent + "- ", "\n\n" + indent + "- ")
+
+    if _EMPTY_LIST_RE.search(front):
+        front = _EMPTY_LIST_RE.sub(lambda _: "rafagas:\n\n" + block + "\n", front, count=1)
+    else:
+        front = _insert_after_list(front, block)
+    post_path.write_text(front + text[fm_end:])
+    logging.info("Attached %d entries to %s", len(items), post_path)
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +655,13 @@ def main() -> None:
         default=MASTODON_FEED_URL,
         help="RSS feed URL to fetch entries from (env: RAF_RSS_URL). "
         "Defaults to https://mastodon.social/@Raf.rss",
+    )
+    parser.add_argument(
+        "--to-post",
+        action="store_true",
+        default=os.environ.get("TO_POST", "").lower() in ("1", "true", "yes"),
+        help="Attach the new entries to the new post instead of "
+        "pending_rafagas.yaml (env: TO_POST).",
     )
     args = parser.parse_args()
 
@@ -579,6 +705,14 @@ def main() -> None:
     logging.info("Found %d entries in feed", len(feed_entries))
 
     # Step 3
+    target_post: Path | None = None
+    if args.to_post:
+        # Idempotent: complete the existing post for this date, if any, and
+        # never re-add a link it already holds (even beyond the lookback window).
+        target_post = find_post(args.date or date.today())
+        if target_post:
+            logging.info("Completing existing post %s", target_post)
+            published_links |= post_links(target_post)
     new_entries = filter_published(feed_entries, published_links)
     logging.info("Found %d new (unpublished) entries", len(new_entries))
 
@@ -591,10 +725,14 @@ def main() -> None:
     translated = translate_and_enrich(new_entries, deepl_key=deepl_key)
 
     # Step 5
-    create_post_scaffold(max_rid, empty_post_dates, post_date=args.date)
-
-    # Step 6
-    write_pending_file(translated)
+    if args.to_post:
+        if target_post is None:
+            target_post = create_post_scaffold(max_rid, empty_post_dates, post_date=args.date)
+        write_entries_to_post(target_post, translated)
+    else:
+        create_post_scaffold(max_rid, empty_post_dates, post_date=args.date)
+        # Step 6
+        write_pending_file(translated)
 
     logging.info("Done!")
 
