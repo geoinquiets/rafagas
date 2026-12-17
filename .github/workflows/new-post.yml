@@ -1,0 +1,127 @@
+name: New post PR
+
+# Manual run: fetches the Mastodon feed, translates the new entries (same flow
+# as `make update`) and adds them to the post of the given date, in a DRAFT
+# pull request. A human then fills in the keywords, edits, and merges.
+#
+# Idempotent: run it as often as you like. If the post (or its branch/PR)
+# already exists, it only appends entries not already published and never
+# touches the existing ones.
+#
+# Requirements: secret DEEPL_API_KEY (optional, falls back to Google Translate)
+# and the repo setting "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Post date (YYYY-MM-DD). Defaults to today (UTC)."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: new-post
+  cancel-in-progress: false
+
+jobs:
+  new-post:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEEPL_API_KEY: ${{ secrets.DEEPL_API_KEY }}
+      BASE: gh-pages
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Pick the working branch
+        id: branch
+        env:
+          INPUT_DATE: ${{ inputs.date }}
+        run: |
+          date="${INPUT_DATE:-$(date -u +%F)}"
+          if ! [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::Invalid date '$date' (expected YYYY-MM-DD)"
+            exit 1
+          fi
+          branch="post/$date"
+          # Continue the work of a previous run (and any human edits) if there is one.
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git checkout -b "$branch" "origin/$branch"
+            echo "Continuing existing branch $branch"
+          else
+            git checkout -b "$branch"
+          fi
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Add the new feed entries to the post
+        env:
+          POST_DATE: ${{ steps.branch.outputs.date }}
+        run: uv run script/update_rafaga.py --to-post
+
+      - name: Commit and push
+        id: commit
+        run: |
+          if [ -z "$(git status --porcelain _posts)" ]; then
+            echo "No new entries, nothing to do."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -t files < <(git ls-files --others --modified --exclude-standard _posts)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 changed post, found: ${files[*]}"
+            exit 1
+          fi
+          file="${files[0]}"
+          rid="$(basename "$file" .md | cut -d- -f4)"
+          added="$(git diff HEAD -U0 -- "$file" | grep -c '^+[ ]*- desc:' || true)"
+          # untracked (brand new) file: no diff, count from the file itself
+          [ "$added" -gt 0 ] || added="$(grep -c '^[ ]*- desc:' "$file")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$file"
+          git commit -m "$rid: add $added entries from the feed"
+          git push -u origin HEAD
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "rid=$rid" >> "$GITHUB_OUTPUT"
+          echo "added=$added" >> "$GITHUB_OUTPUT"
+
+      - name: Open a draft PR (if none is open)
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          BRANCH: ${{ steps.branch.outputs.branch }}
+          DATE: ${{ steps.branch.outputs.date }}
+          RID: ${{ steps.commit.outputs.rid }}
+        run: |
+          existing="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json url --jq '.[0].url')"
+          if [ -n "$existing" ]; then
+            echo "PR already open, updated with new commit: $existing"
+            exit 0
+          fi
+          cat > "$RUNNER_TEMP/body.md" <<BODY
+          Draft post **$RID** ($DATE) built from the Mastodon feed.
+
+          Before merging:
+          - [ ] Fill in \`keyw\` for every entry (lowercase, one word)
+          - [ ] Review and edit the translated \`desc\` texts
+          - [ ] Remove entries that do not belong
+          - [ ] Mark the PR ready for review (this runs the post validation)
+
+          Re-running the "New post PR" workflow for this date appends new feed entries here without touching existing ones.
+
+          Created by: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          BODY
+          gh pr create --draft \
+            --base "$BASE" \
+            --head "$BRANCH" \
+            --title "$RID" \
+            --body-file "$RUNNER_TEMP/body.md"
