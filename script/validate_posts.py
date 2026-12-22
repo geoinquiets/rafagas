@@ -59,6 +59,7 @@ REPUBLISHED_LOOKBACK_DAYS = 180
 POST_KEYS = {"layout", "date", "rid", "rafagas", "author", "title", "permalink", "translator"}
 LINK_KEYS = {
     "keyw", "desc", "link", "lang", "via", "invalid", "nocheck",
+    "src",  # URL as posted in the toot, written by update_rafaga.py: the stable id used to detect duplicates
     "microlink", "lastCheck",  # written by scripts/microlink.py and script/check-links
     "orig", "orig_date", "toot",  # reserved for the translation automation
 }

@@ -69,6 +69,7 @@ The content of the frontmatter are:
   * `link`: the link to share. If possible, do not use redirecting services.
 
 Additionally, the following properties can be also added to any link:
+  * `src`: Added by `make update-post`. The URL exactly as it was posted on Mastodon. It never changes, even if you edit `link` (resolve a redirect, remove parameters...), and it is how the automation detects links that are already published. Do not edit it.
   * `lang`: Optional. If the link content is not in English, add this property using the [ISO 639-1][3] language identifier (ex. `ES`, `DE`)
   * `via`: if someone else shared the link with Raf, add this property with the social network handle (include the `@` character). Always use single quotes.
   * `invalid: true`: a maintenance property. It shows that the link does not work anymore.
