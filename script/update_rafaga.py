@@ -447,8 +447,8 @@ def create_post_scaffold(
         "---\n"
         f"date: {today.isoformat()}\n"
         "layout: rafaga\n"
-        f"rid: {next_rid}\n"
         "rafagas: []\n"
+        f"rid: {next_rid}\n"
         "---\n"
     )
     filepath.write_text(content)
@@ -577,7 +577,7 @@ def _insert_after_list(front: str, block: str) -> str:
             last = i
         else:
             break
-    lines[last + 1 : last + 1] = ["", *block.split("\n")]
+    lines[last + 1 : last + 1] = block.split("\n")
     out = "\n".join(lines)
     return out if out.endswith("\n") else out + "\n"
 
@@ -618,13 +618,11 @@ def write_entries_to_post(post_path: Path, entries: list[dict]) -> None:
         default_flow_style=False,
         allow_unicode=True,
         sort_keys=False,
-        width=120,
     )
     block = "\n".join((indent + l) if l else l for l in dumped.rstrip("\n").split("\n"))
-    block = block.replace("\n" + indent + "- ", "\n\n" + indent + "- ")
 
     if _EMPTY_LIST_RE.search(front):
-        front = _EMPTY_LIST_RE.sub(lambda _: "rafagas:\n\n" + block + "\n", front, count=1)
+        front = _EMPTY_LIST_RE.sub(lambda _: "rafagas:\n" + block, front, count=1)
     else:
         front = _insert_after_list(front, block)
     post_path.write_text(front + text[fm_end:])
